@@ -139,8 +139,18 @@ The agent differs from the direct setup in three ways:
   either, run `ssh-add -e /usr/local/lib/se-pkcs11.dylib` and add the module
   again.
 
-A `-t bio` key asks for Touch ID at every signature in the agent too. A
-`-t none` key signs silently for anyone who can reach the agent, including
+A `-t bio` key asks for Touch ID at every signature in the agent too. To be
+asked less often, add a line to `~/.ssh/se-pkcs11.conf`:
+
+```
+touch-id-reuse=30
+```
+
+One approval then covers all signatures with that key for the next 30
+seconds, including those requested by a host you forward the agent to. The
+default, 0, asks every time.
+
+A `-t none` key signs silently for anyone who can reach the agent, including
 hosts you forward it to. Restrict such a key when you add the module:
 `ssh-add -t <seconds>` makes the keys expire, and `ssh-add -h <host>` allows
 them for that host only.

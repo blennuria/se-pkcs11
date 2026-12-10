@@ -28,6 +28,12 @@
 //          No list, or an empty one, exposes every EC key of the token. A list
 //          that is given but unusable (unreadable file, no valid entry)
 //          exposes no keys at all. Problems are reported on stderr.
+//   Touch ID
+//          A key that requires Touch ID asks for it at every signature. The
+//          entry "touch-id-reuse=SECONDS" in the key list lets one approval
+//          cover further signatures with the same key for that many seconds.
+//          That only matters in a process that signs more than once, such as
+//          ssh-agent.
 //
 // Only what OpenSSH needs is implemented: one slot holding one token, a single
 // find or sign operation at a time, CKM_ECDSA signatures. Every other PKCS#11
@@ -39,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -47,7 +54,7 @@
 #include "pkcs11.h"
 
 #define LIB_VERSION_MAJOR   0
-#define LIB_VERSION_MINOR   4
+#define LIB_VERSION_MINOR   5
 #define MANUFACTURER        "se-pkcs11"
 #define TOKEN_LABEL         "Secure Enclave"
 
@@ -57,6 +64,8 @@
 #define DEFAULT_TOKEN       "com.apple.ctkcard"
 #define DEFAULT_KEYS_FILE   ".ssh/se-pkcs11.conf"     // relative to $HOME
 #define ANY_TOKEN           "*"
+#define OPTION_TOUCH_ID_REUSE "touch-id-reuse="
+#define MAX_TOUCH_ID_REUSE  86400       // seconds
 
 #define SLOT_ID             1
 #define MAX_KEYS            16          // keys exposed, and hashes in the key list
@@ -87,6 +96,7 @@ static char          g_token[256] = DEFAULT_TOKEN;
 static unsigned char g_wanted[MAX_KEYS][KEY_ID_LEN];
 static int           g_nwanted;             // 0: no key list, expose every key
 static int           g_list_broken;         // a key list was given but cannot be used
+static long          g_touch_id_reuse;      // seconds one Touch ID approval lasts; 0: ask every time
 
 // Keys found on the token, reloaded by C_Initialize and C_OpenSession.
 static se_key g_keys[MAX_KEYS];
@@ -107,6 +117,16 @@ static int      g_finding;
 // State of C_SignInit / C_Sign.
 static se_key g_sign_key;
 static int    g_signing;
+
+// Authentication contexts that were approved and may be reused, one per key
+// (see touch-id-reuse).
+static struct {
+    unsigned char id[KEY_ID_LEN];
+    CFTypeRef     context;                  // NULL: unused
+    time_t        expires;                  // on the monotonic clock
+} g_approved[MAX_KEYS];
+
+static void forget_approvals(void);
 
 // ---------- configuration ----------
 
@@ -160,9 +180,32 @@ static void quote_entry(char *dst, size_t size, const char *s, size_t len) {
     dst[n] = 0;
 }
 
-// Adds the hashes of a key list to g_wanted; invalid entries are reported and
-// skipped. `source` names the list in messages. Returns the number of
-// entries, valid or not.
+// Is this entry the touch-id-reuse option? If so, sets g_touch_id_reuse; a bad
+// value is reported and leaves it alone.
+static int parse_option(const char *s, size_t len, const char *source) {
+    size_t name_len = strlen(OPTION_TOUCH_ID_REUSE);
+    if (len < name_len || memcmp(s, OPTION_TOUCH_ID_REUSE, name_len) != 0) return 0;
+    long seconds = 0;
+    int ok = len > name_len;
+    for (size_t i = name_len; ok && i < len; i++) {
+        ok = s[i] >= '0' && s[i] <= '9';
+        if (ok) seconds = seconds * 10 + (s[i] - '0');
+        if (seconds > MAX_TOUCH_ID_REUSE) ok = 0;
+    }
+    if (ok) {
+        g_touch_id_reuse = seconds;
+    } else {
+        char text[52];
+        quote_entry(text, sizeof text, s, len);
+        report("%s: ignoring \"%s\": expected a number of seconds up to %d",
+               source, text, MAX_TOUCH_ID_REUSE);
+    }
+    return 1;
+}
+
+// Adds the hashes of a key list to g_wanted and applies its options; invalid
+// entries are reported and skipped. `source` names the list in messages.
+// Returns the number of key entries, valid or not.
 static int parse_key_list(const char *s, size_t len, const char *source) {
     int entries = 0, overflow = 0;
     size_t i = 0;
@@ -175,13 +218,16 @@ static int parse_key_list(const char *s, size_t len, const char *source) {
 
         size_t start = i;
         while (i < len && !is_separator(s[i]) && s[i] != '#') i++;
+        if (parse_option(s + start, i - start, source)) continue;
         entries++;
 
         unsigned char id[KEY_ID_LEN];
         if (!parse_key_id(s + start, i - start, id)) {
             char text[52];
             quote_entry(text, sizeof text, s + start, i - start);
-            report("%s: ignoring \"%s\": not a 40-digit hex key hash", source, text);
+            report("%s: ignoring \"%s\": %s", source, text,
+                   memchr(s + start, '=', i - start) ? "unknown option"
+                                                     : "not a 40-digit hex key hash");
             continue;
         }
         if (key_listed(id)) continue;
@@ -232,7 +278,8 @@ static char *read_file(const char *path, size_t *len) {
 }
 
 // Fills g_wanted from the first key list source that is set, or leaves it
-// empty (every key). Sets g_list_broken when a given list cannot be used.
+// empty (every key), and applies the options found there. Sets g_list_broken
+// when a given list cannot be used.
 static void load_key_list(void) {
     const char *keys = getenv(ENV_KEYS);
     if (keys && *keys) {
@@ -272,6 +319,8 @@ static void load_config(void) {
 
     g_nwanted = 0;
     g_list_broken = 0;
+    g_touch_id_reuse = 0;
+    forget_approvals();
     load_key_list();
 }
 
@@ -510,26 +559,69 @@ static SecKeyAlgorithm digest_algorithm(CK_ULONG len) {
     }
 }
 
-// Signs a digest with the private key of k and writes r || s to sig. May wait
-// for Touch ID, so it runs without the lock.
-static CK_RV sign_digest(const se_key *k, const CK_BYTE *digest, CK_ULONG len, CK_BYTE *sig) {
-    // Every signature gets a context of its own, so a key that needs Touch
-    // ID asks for it each time, also in a long-lived process such as
-    // ssh-agent's helper.
-    CFTypeRef auth_context = copy_auth_context();
-    SecKeyRef key = copy_private_key(k->id, auth_context);
-    if (!key) {
-        if (auth_context) CFRelease(auth_context);
-        return CKR_KEY_HANDLE_INVALID;
-    }
+// Seconds on a clock that never jumps and keeps running while the Mac sleeps.
+static time_t monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
 
-    CFDataRef data = CFDataCreate(NULL, digest, (CFIndex)len);
+// The functions below manage g_approved and need the lock.
+
+static void forget_approval(size_t slot) {
+    if (g_approved[slot].context) CFRelease(g_approved[slot].context);
+    g_approved[slot].context = NULL;
+}
+
+static void forget_approvals(void) {
+    for (size_t i = 0; i < MAX_KEYS; i++) forget_approval(i);
+}
+
+static void forget_key_approval(const unsigned char id[KEY_ID_LEN]) {
+    for (size_t i = 0; i < MAX_KEYS; i++)
+        if (g_approved[i].context && memcmp(g_approved[i].id, id, KEY_ID_LEN) == 0) forget_approval(i);
+}
+
+// The approved context of a key, retained, or NULL if there is none or its
+// time is up. Forgets every context whose time is up.
+static CFTypeRef copy_approved_context(const unsigned char id[KEY_ID_LEN], time_t now) {
+    CFTypeRef found = NULL;
+    for (size_t i = 0; i < MAX_KEYS; i++) {
+        if (!g_approved[i].context) continue;
+        if (now >= g_approved[i].expires) forget_approval(i);
+        else if (memcmp(g_approved[i].id, id, KEY_ID_LEN) == 0) found = CFRetain(g_approved[i].context);
+    }
+    return found;
+}
+
+// Remembers the context a signature was just approved with, for
+// g_touch_id_reuse seconds from now. Does nothing if reuse is off.
+static void keep_approved_context(const unsigned char id[KEY_ID_LEN], CFTypeRef context, time_t now) {
+    if (g_touch_id_reuse <= 0 || !context) return;
+    size_t slot = MAX_KEYS;
+    for (size_t i = 0; i < MAX_KEYS && slot == MAX_KEYS; i++)           // the key's own slot,
+        if (g_approved[i].context && memcmp(g_approved[i].id, id, KEY_ID_LEN) == 0) slot = i;
+    for (size_t i = 0; i < MAX_KEYS && slot == MAX_KEYS; i++)           // or a free one,
+        if (!g_approved[i].context) slot = i;
+    if (slot == MAX_KEYS) {                                             // or the first to expire
+        slot = 0;
+        for (size_t i = 1; i < MAX_KEYS; i++)
+            if (g_approved[i].expires < g_approved[slot].expires) slot = i;
+    }
+    forget_approval(slot);
+    memcpy(g_approved[slot].id, id, KEY_ID_LEN);
+    g_approved[slot].context = CFRetain(context);
+    g_approved[slot].expires = now + (time_t)g_touch_id_reuse;
+}
+
+// Signs with the private key of k, looked up with auth_context.
+static CK_RV sign_with_context(const se_key *k, CFDataRef digest, SecKeyAlgorithm algorithm,
+                               CFTypeRef auth_context, CK_BYTE *sig) {
+    SecKeyRef key = copy_private_key(k->id, auth_context);
+    if (!key) return CKR_KEY_HANDLE_INVALID;
     CFErrorRef err = NULL;
-    CFDataRef der = data ? SecKeyCreateSignature(key, digest_algorithm(len), data, &err) : NULL;
-    if (data) CFRelease(data);
+    CFDataRef der = SecKeyCreateSignature(key, algorithm, digest, &err);
     CFRelease(key);
-    if (auth_context) CFRelease(auth_context);
-    if (!data) return CKR_HOST_MEMORY;
     if (!der) {
         if (err) CFRelease(err);
         return CKR_FUNCTION_FAILED;
@@ -537,6 +629,45 @@ static CK_RV sign_digest(const se_key *k, const CK_BYTE *digest, CK_ULONG len, C
     int ok = ecdsa_der_to_raw(CFDataGetBytePtr(der), (size_t)CFDataGetLength(der), sig, k->field_len);
     CFRelease(der);
     return ok ? CKR_OK : CKR_FUNCTION_FAILED;
+}
+
+// Signs a digest with the private key of k and writes r || s to sig. May wait
+// for Touch ID, so it runs without the lock.
+static CK_RV sign_digest(const se_key *k, const CK_BYTE *digest, CK_ULONG len, CK_BYTE *sig) {
+    CFDataRef data = CFDataCreate(NULL, digest, (CFIndex)len);
+    if (!data) return CKR_HOST_MEMORY;
+    SecKeyAlgorithm algorithm = digest_algorithm(len);
+    CK_RV rv = CKR_FUNCTION_FAILED;
+
+    // With touch-id-reuse, first try the context of a recent approval.
+    LOCK();
+    CFTypeRef context = copy_approved_context(k->id, monotonic_seconds());
+    UNLOCK();
+    if (context) {
+        rv = sign_with_context(k, data, algorithm, context, sig);
+        CFRelease(context);
+        if (rv != CKR_OK) {                           // it stopped working: ask again below
+            LOCK();
+            forget_key_approval(k->id);
+            UNLOCK();
+        }
+    }
+
+    // Otherwise the signature gets a context of its own, so a key that needs
+    // Touch ID asks for it, also in a long-lived process such as ssh-agent's
+    // helper.
+    if (rv != CKR_OK) {
+        context = copy_auth_context();
+        rv = sign_with_context(k, data, algorithm, context, sig);
+        if (rv == CKR_OK) {
+            LOCK();
+            keep_approved_context(k->id, context, monotonic_seconds());
+            UNLOCK();
+        }
+        if (context) CFRelease(context);
+    }
+    CFRelease(data);
+    return rv;
 }
 
 // ---------- PKCS#11 functions ----------
@@ -558,6 +689,9 @@ static CK_RV se_Initialize(CK_VOID_PTR args) {
 
 static CK_RV se_Finalize(CK_VOID_PTR reserved) {
     (void)reserved;
+    LOCK();
+    forget_approvals();
+    UNLOCK();
     return CKR_OK;
 }
 

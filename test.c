@@ -86,6 +86,7 @@ static void t_capture_end(void) {
 static int t_parse(const char *s) {
     g_nwanted = 0;
     g_list_broken = 0;
+    g_touch_id_reuse = 0;
     t_capture_begin();
     int entries = parse_key_list(s, strlen(s), "test");
     t_capture_end();
@@ -144,6 +145,30 @@ static void test_parse_key_list(void) {
     // Messages shorten long entries and hide control characters.
     CHECK(t_parse("\x1b[31m" "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") == 1);
     CHECK(strstr(t_err, "\"?[31mzzz") && strstr(t_err, "...\"") && !strchr(t_err, '\x1b'));
+}
+
+static void test_options(void) {
+    puts("options");
+    // An option is not a key entry: on its own it leaves the list empty.
+    CHECK(t_parse("touch-id-reuse=30") == 0 && g_touch_id_reuse == 30 && g_nwanted == 0 && !*t_err);
+    CHECK(t_parse(H1 "\ntouch-id-reuse=5 # comment\n") == 1 && t_only(H1) && g_touch_id_reuse == 5);
+    CHECK(t_parse("touch-id-reuse=0") == 0 && g_touch_id_reuse == 0 && !*t_err);
+    CHECK(t_parse("touch-id-reuse=86400") == 0 && g_touch_id_reuse == 86400 && !*t_err);
+    CHECK(t_parse("touch-id-reuse=10;touch-id-reuse=20") == 0 && g_touch_id_reuse == 20);   // the last one wins
+
+    // A bad value is reported and changes nothing.
+    static const char *const bad[] = { "touch-id-reuse=", "touch-id-reuse=86401", "touch-id-reuse=abc",
+                                       "touch-id-reuse=-5", "touch-id-reuse=1.5", "touch-id-reuse=1x",
+                                       "touch-id-reuse=99999999999999999999999999" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(t_parse(bad[i]) == 0 && g_touch_id_reuse == 0 && strstr(t_err, "expected a number of seconds"));
+    CHECK(t_parse("touch-id-reuse=30 touch-id-reuse=oops") == 0 && g_touch_id_reuse == 30);
+
+    // Anything else with '=' counts as an invalid key entry, so a typo cannot
+    // turn a list into "every key".
+    CHECK(t_parse("touch-id-reuze=30") == 1 && g_touch_id_reuse == 0 && strstr(t_err, "unknown option"));
+    CHECK(t_parse("Touch-ID-Reuse=30") == 1 && g_touch_id_reuse == 0 && strstr(t_err, "unknown option"));
+    CHECK(t_parse("2jmj7l5rSw0yVb/vlWAYkK/YBwk=") == 1 && g_nwanted == 0);     // a base64 hash
 }
 
 static void test_load_config(void) {
@@ -264,8 +289,25 @@ static void test_load_config(void) {
     t_load();
     CHECK(t_all_keys() && !*t_err);
 
+    // Options come from the same source as the key list.
+    setenv(ENV_KEYS, H3 ";touch-id-reuse=7", 1);
+    t_load();
+    CHECK(t_only(H3) && g_touch_id_reuse == 7 && !*t_err);
     unsetenv(ENV_KEYS);
     unsetenv(ENV_KEYS_FILE);
+    t_write(t_conf, "touch-id-reuse=30\n");
+    t_load();
+    CHECK(t_all_keys() && g_touch_id_reuse == 30 && !*t_err);           // no keys listed: every key
+    t_write(t_conf, H1 "  # my key\ntouch-id-reuse=45\n");
+    t_load();
+    CHECK(t_only(H1) && g_touch_id_reuse == 45 && !*t_err);
+    t_write(t_conf, H1 "\n");
+    t_load();
+    CHECK(t_only(H1) && g_touch_id_reuse == 0);                         // gone from the file: off again
+    t_write(t_conf, "touch-id-reuze=30\n");
+    t_load();
+    CHECK(g_list_broken && g_touch_id_reuse == 0 && strstr(t_err, "unknown option"));
+
     unlink(t_conf);
     unlink(t_other);
 }
@@ -320,6 +362,87 @@ static void test_auth_context(void) {
     if (with_context) CFRelease(with_context);
     if (a) CFRelease(a);
     if (b) CFRelease(b);
+}
+
+// Any CF object can stand in for a context here: they are only retained and released.
+static CFTypeRef t_context(void) { return CFArrayCreateMutable(NULL, 0, NULL); }
+
+static int t_approvals(void) {
+    int n = 0;
+    for (size_t i = 0; i < MAX_KEYS; i++) n += g_approved[i].context != NULL;
+    return n;
+}
+
+static void test_approvals(void) {
+    puts("approved contexts");
+    unsigned char a[KEY_ID_LEN], b[KEY_ID_LEN];
+    t_id(H1, a);
+    t_id(H2, b);
+    CFTypeRef c1 = t_context(), c2 = t_context(), got;
+    forget_approvals();
+
+    // Off by default: nothing is kept.
+    g_touch_id_reuse = 0;
+    keep_approved_context(a, c1, 100);
+    CHECK(t_approvals() == 0 && copy_approved_context(a, 100) == NULL && CFGetRetainCount(c1) == 1);
+
+    // On: an approval is kept for its key until the time is up.
+    g_touch_id_reuse = 10;
+    keep_approved_context(a, c1, 100);
+    CHECK(t_approvals() == 1 && CFGetRetainCount(c1) == 2);
+    got = copy_approved_context(a, 109);
+    CHECK(got == c1 && CFGetRetainCount(c1) == 3);
+    if (got) CFRelease(got);
+    CHECK(copy_approved_context(b, 109) == NULL);                       // another key asks for itself
+    CHECK(copy_approved_context(a, 110) == NULL && t_approvals() == 0 && CFGetRetainCount(c1) == 1);
+    keep_approved_context(a, NULL, 100);                                // no context: nothing to keep
+    CHECK(t_approvals() == 0);
+
+    // A new approval replaces the old one. Reusing an approval does not extend it.
+    keep_approved_context(a, c1, 200);
+    keep_approved_context(a, c2, 205);
+    CHECK(t_approvals() == 1 && CFGetRetainCount(c1) == 1 && CFGetRetainCount(c2) == 2);
+    got = copy_approved_context(a, 214);
+    CHECK(got == c2);
+    if (got) CFRelease(got);
+    CHECK(copy_approved_context(a, 215) == NULL);
+
+    // An expired approval of one key goes away when another key is looked up.
+    keep_approved_context(a, c1, 300);
+    CHECK(copy_approved_context(b, 400) == NULL && t_approvals() == 0);
+
+    // Forgetting one key, then all of them.
+    keep_approved_context(a, c1, 500);
+    keep_approved_context(b, c2, 500);
+    forget_key_approval(a);
+    CHECK(copy_approved_context(a, 501) == NULL && t_approvals() == 1);
+    got = copy_approved_context(b, 501);
+    CHECK(got == c2);
+    if (got) CFRelease(got);
+    forget_approvals();
+    CHECK(t_approvals() == 0 && CFGetRetainCount(c1) == 1 && CFGetRetainCount(c2) == 1);
+
+    // A full table drops the approval that expires first.
+    CFTypeRef many[MAX_KEYS + 1];
+    for (int i = 0; i <= MAX_KEYS; i++) {
+        unsigned char id[KEY_ID_LEN] = { (unsigned char)(i + 1) };
+        many[i] = t_context();
+        keep_approved_context(id, many[i], 600 + i);
+    }
+    CHECK(t_approvals() == MAX_KEYS && CFGetRetainCount(many[0]) == 1 &&
+          CFGetRetainCount(many[1]) == 2 && CFGetRetainCount(many[MAX_KEYS]) == 2);
+
+    // Reloading the configuration and C_Finalize forget everything.
+    t_load();
+    CHECK(t_approvals() == 0 && g_touch_id_reuse == 0 && CFGetRetainCount(many[MAX_KEYS]) == 1);
+    g_touch_id_reuse = 10;
+    keep_approved_context(a, c1, 700);
+    CHECK(se_Finalize(NULL) == CKR_OK && t_approvals() == 0 && CFGetRetainCount(c1) == 1);
+    g_touch_id_reuse = 0;
+
+    for (int i = 0; i <= MAX_KEYS; i++) CFRelease(many[i]);
+    CFRelease(c1);
+    CFRelease(c2);
 }
 
 // ---------- signatures ----------
@@ -542,6 +665,21 @@ static void test_objects(void) {
     CHECK(se_Sign(0, digest, 48, sig, &siglen) == CKR_KEY_HANDLE_INVALID);
     CHECK(se_Sign(0, digest, 48, sig, &siglen) == CKR_OPERATION_NOT_INITIALIZED);
 
+    // With touch-id-reuse on, a failed signature leaves no approval behind,
+    // and a stale approval is forgotten.
+    g_touch_id_reuse = 60;
+    CHECK(se_SignInit(0, &ecdsa, 2) == CKR_OK);
+    siglen = sizeof sig;
+    CHECK(se_Sign(0, digest, 32, sig, &siglen) == CKR_KEY_HANDLE_INVALID && t_approvals() == 0);
+    CFTypeRef stale = copy_auth_context();          // a real one: the lookup hands it to the system
+    keep_approved_context(g_keys[0].id, stale, monotonic_seconds());
+    CHECK(t_approvals() == 1 && se_SignInit(0, &ecdsa, 2) == CKR_OK);
+    siglen = sizeof sig;
+    CHECK(se_Sign(0, digest, 32, sig, &siglen) == CKR_KEY_HANDLE_INVALID && t_approvals() == 0);
+    CHECK(stale && CFGetRetainCount(stale) == 1);
+    if (stale) CFRelease(stale);
+    g_touch_id_reuse = 0;
+
     g_nkeys = 0;
 }
 
@@ -631,10 +769,12 @@ int main(int argc, char **argv) {
     unsetenv(ENV_KEYS_FILE);
 
     test_parse_key_list();
+    test_options();
     test_load_config();
     test_key_wanted();
     test_token_matches();
     test_auth_context();
+    test_approvals();
     test_ecdsa_der_to_raw();
     test_digest_algorithm();
     test_objects();
