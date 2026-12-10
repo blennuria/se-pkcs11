@@ -1,0 +1,10 @@
+# build outputs
+/se-pkcs11.dylib
+/se-pkcs11.dylib.sha256
+/se-pkcs11-test
+/se-pkcs11-test-x86_64
+*.dSYM/
+
+# editors, Finder
+*.swp
+.DS_Store

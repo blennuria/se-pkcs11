@@ -1,0 +1,24 @@
+Host github.com
+    User git
+
+Host *
+    # Main key: P-384 from the Secure Enclave, through the PKCS#11 module
+    PKCS11Provider /usr/local/lib/se-pkcs11.dylib
+    IdentityFile ~/.ssh/se-p384.pub
+
+    # Fallback during the migration: the previous P-256 sk key from the Secure Enclave
+    # (remove once the P-384 key has been added everywhere)
+    SecurityKeyProvider /usr/lib/ssh-keychain.dylib
+    IdentityFile ~/.ssh/<your sk key>
+
+    # Offer servers only the keys listed above
+    IdentitiesOnly yes
+
+    # Fewer Touch ID prompts: repeated connections to the same host go through
+    # the connection that is already open, without a new signature
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%C
+    ControlPersist 10m
+
+    # Post-quantum key exchange only (servers without it will refuse the connection)
+    #KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com

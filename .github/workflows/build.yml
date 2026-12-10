@@ -1,0 +1,84 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          cc --version
+          xcrun --show-sdk-version
+          ssh -V
+
+      - name: Build
+        run: make WERROR=1
+
+      - name: Test
+        run: make test WERROR=1
+
+      - name: Test the x86_64 slice under Rosetta
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            make test-x86_64 WERROR=1
+          else
+            echo "::notice::Rosetta is not available; the x86_64 slice was built but not tested"
+          fi
+
+      - name: Load the module into the system ssh-keygen
+        run: |
+          # The runner has no Secure Enclave keys, so ssh-keygen finds none and
+          # fails; this only checks that the system OpenSSH loads the module.
+          out=$(ssh-keygen -v -D "$PWD/se-pkcs11.dylib" 2>&1 </dev/null || true)
+          printf '%s\n' "$out"
+          grep -q 'manufacturerID <se-pkcs11>' <<<"$out"
+
+      - name: Describe the build
+        run: |
+          lipo -archs se-pkcs11.dylib
+          vtool -show-build se-pkcs11.dylib
+          shasum -a 256 se-pkcs11.dylib | tee se-pkcs11.dylib.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: se-pkcs11
+          path: |
+            se-pkcs11.dylib
+            se-pkcs11.dylib.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: se-pkcs11
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -c se-pkcs11.dylib.sha256
+          gh release create "$TAG" se-pkcs11.dylib se-pkcs11.dylib.sha256 --verify-tag --generate-notes
