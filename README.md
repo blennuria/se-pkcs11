@@ -45,7 +45,7 @@ sc_auth create-ctk-identity -l ssh-p384 -k p-384-ne -t bio
 
 - `-k p-384-ne` creates a P-384 key that cannot be exported from the
   enclave. Use `p-256-ne` for P-256.
-- `-t bio` protects the key with Touch ID. `-t none` never asks.
+- `-t bio` makes every signature ask for Touch ID. `-t none` never asks.
 - `-l` sets the label, which becomes the comment of the public key.
 
 ### 3. Export the public key
@@ -130,7 +130,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.se-pkcs11-add.plis
 To undo it, run `launchctl bootout gui/$(id -u)/local.se-pkcs11-add` and
 delete the file.
 
-The agent behaves differently from the direct setup in four ways:
+The agent differs from the direct setup in three ways:
 
 - It loads modules only from `/usr/lib` and `/usr/local/lib`.
 - The module sees the agent's environment, not your shell's. Choose keys
@@ -138,9 +138,12 @@ The agent behaves differently from the direct setup in four ways:
 - Keys and the key list are read when the module is added. After changing
   either, run `ssh-add -e /usr/local/lib/se-pkcs11.dylib` and add the module
   again.
-- Touch ID is asked for only once, at the first signature. After that the
-  agent signs without asking until the module is removed, and so can any
-  host you forward the agent to.
+
+A `-t bio` key asks for Touch ID at every signature in the agent too. A
+`-t none` key signs silently for anyone who can reach the agent, including
+hosts you forward it to. Restrict such a key when you add the module:
+`ssh-add -t <seconds>` makes the keys expire, and `ssh-add -h <host>` allows
+them for that host only.
 
 ## Troubleshooting
 

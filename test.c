@@ -310,6 +310,18 @@ static void test_token_matches(void) {
     snprintf(g_token, sizeof g_token, "%s", DEFAULT_TOKEN);
 }
 
+static void test_auth_context(void) {
+    puts("authentication context");
+    CFTypeRef a = copy_auth_context(), b = copy_auth_context();
+    CHECK(a != NULL && b != NULL && a != b);
+    CFArrayRef plain = copy_token_keys(NULL), with_context = copy_token_keys(a);
+    CHECK((plain ? CFArrayGetCount(plain) : 0) == (with_context ? CFArrayGetCount(with_context) : 0));
+    if (plain) CFRelease(plain);
+    if (with_context) CFRelease(with_context);
+    if (a) CFRelease(a);
+    if (b) CFRelease(b);
+}
+
 // ---------- signatures ----------
 
 // DER SEQUENCE { INTEGER r, INTEGER s } from the given content octets.
@@ -622,6 +634,7 @@ int main(int argc, char **argv) {
     test_load_config();
     test_key_wanted();
     test_token_matches();
+    test_auth_context();
     test_ecdsa_der_to_raw();
     test_digest_algorithm();
     test_objects();

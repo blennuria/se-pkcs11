@@ -24,7 +24,8 @@ PKCS11_H_SHA256 = 994adf236b13691344eb8db586807f17f5909f3a99b760161af21eab634eff
 
 WARNINGS   = -Wall -Wextra -Wpedantic $(if $(WERROR),-Werror)
 COMMON     = -std=c2x $(WARNINGS) -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
-FRAMEWORKS = -framework Security -framework CoreFoundation
+FRAMEWORKS = -framework Security -framework CoreFoundation \
+             -framework LocalAuthentication -lobjc
 SOURCES    = se-pkcs11.c pkcs11.h Makefile
 
 .PHONY: all test test-x86_64 install uninstall clean

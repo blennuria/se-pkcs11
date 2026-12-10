@@ -6,8 +6,8 @@
 // security keys (sk-ecdsa-sha2-nistp256@openssh.com). This module serves them
 // over plain PKCS#11 instead, so OpenSSH sees ordinary ecdsa-sha2-nistp256,
 // -nistp384 and -nistp521 keys. Private keys never leave the token: signing
-// goes through SecKeyCreateSignature, and the system asks for Touch ID when a
-// key requires it.
+// goes through SecKeyCreateSignature, and a key that requires Touch ID asks
+// for it at every signature.
 //
 // Build with the Makefile next to this file (pkcs11.h is vendored from
 // openssh-portable).
@@ -39,13 +39,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 
 #include "pkcs11.h"
 
 #define LIB_VERSION_MAJOR   0
-#define LIB_VERSION_MINOR   3
+#define LIB_VERSION_MINOR   4
 #define MANUFACTURER        "se-pkcs11"
 #define TOKEN_LABEL         "Secure Enclave"
 
@@ -290,13 +292,25 @@ static int token_matches(CFDictionaryRef item) {
 
 // ---------- keys on the token ----------
 
-// All private keys of all CryptoTokenKit tokens, with attributes and references.
-static CFArrayRef copy_token_keys(void) {
-    const void *k[] = { kSecClass, kSecAttrKeyClass, kSecAttrAccessGroup,
-                        kSecReturnRef, kSecReturnAttributes, kSecMatchLimit };
-    const void *v[] = { kSecClassKey, kSecAttrKeyClassPrivate, kSecAttrAccessGroupToken,
-                        kCFBooleanTrue, kCFBooleanTrue, kSecMatchLimitAll };
-    CFDictionaryRef query = CFDictionaryCreate(NULL, k, v, (CFIndex)(sizeof k / sizeof k[0]),
+// A new LocalAuthentication context (an LAContext object), or NULL if there
+// is none to be had. A key looked up with a context of its own asks for Touch
+// ID again; keys looked up without one ask only once per process.
+static CFTypeRef copy_auth_context(void) {
+    Class cls = objc_getClass("LAContext");
+    if (!cls) return NULL;
+    id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    return (CFTypeRef)send((id)cls, sel_registerName("new"));
+}
+
+// All private keys of all CryptoTokenKit tokens, with attributes and
+// references. The references use auth_context unless it is NULL.
+static CFArrayRef copy_token_keys(CFTypeRef auth_context) {
+    const void *k[] = { kSecClass, kSecAttrKeyClass, kSecAttrAccessGroup, kSecReturnRef,
+                        kSecReturnAttributes, kSecMatchLimit, kSecUseAuthenticationContext };
+    const void *v[] = { kSecClassKey, kSecAttrKeyClassPrivate, kSecAttrAccessGroupToken, kCFBooleanTrue,
+                        kCFBooleanTrue, kSecMatchLimitAll, auth_context };
+    CFIndex n = (CFIndex)(sizeof k / sizeof k[0]) - (auth_context ? 0 : 1);
+    CFDictionaryRef query = CFDictionaryCreate(NULL, k, v, n,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (!query) return NULL;
     CFTypeRef out = NULL;
@@ -349,7 +363,7 @@ static int read_key(CFDictionaryRef item, se_key *k, SecKeyRef *ref) {
 
 static void reload_keys(void) {
     g_nkeys = 0;
-    CFArrayRef items = copy_token_keys();
+    CFArrayRef items = copy_token_keys(NULL);
     if (!items) return;
     for (CFIndex i = 0; i < CFArrayGetCount(items) && g_nkeys < MAX_KEYS; i++) {
         se_key k;
@@ -361,8 +375,8 @@ static void reload_keys(void) {
 }
 
 // Looks the private key up again right before signing, by its CKA_ID.
-static SecKeyRef copy_private_key(const unsigned char id[KEY_ID_LEN]) {
-    CFArrayRef items = copy_token_keys();
+static SecKeyRef copy_private_key(const unsigned char id[KEY_ID_LEN], CFTypeRef auth_context) {
+    CFArrayRef items = copy_token_keys(auth_context);
     if (!items) return NULL;
     SecKeyRef found = NULL;
     for (CFIndex i = 0; i < CFArrayGetCount(items) && !found; i++) {
@@ -499,15 +513,23 @@ static SecKeyAlgorithm digest_algorithm(CK_ULONG len) {
 // Signs a digest with the private key of k and writes r || s to sig. May wait
 // for Touch ID, so it runs without the lock.
 static CK_RV sign_digest(const se_key *k, const CK_BYTE *digest, CK_ULONG len, CK_BYTE *sig) {
-    SecKeyRef key = copy_private_key(k->id);
-    if (!key) return CKR_KEY_HANDLE_INVALID;
+    // Every signature gets a context of its own, so a key that needs Touch
+    // ID asks for it each time, also in a long-lived process such as
+    // ssh-agent's helper.
+    CFTypeRef auth_context = copy_auth_context();
+    SecKeyRef key = copy_private_key(k->id, auth_context);
+    if (!key) {
+        if (auth_context) CFRelease(auth_context);
+        return CKR_KEY_HANDLE_INVALID;
+    }
 
     CFDataRef data = CFDataCreate(NULL, digest, (CFIndex)len);
-    if (!data) { CFRelease(key); return CKR_HOST_MEMORY; }
     CFErrorRef err = NULL;
-    CFDataRef der = SecKeyCreateSignature(key, digest_algorithm(len), data, &err);
-    CFRelease(data);
+    CFDataRef der = data ? SecKeyCreateSignature(key, digest_algorithm(len), data, &err) : NULL;
+    if (data) CFRelease(data);
     CFRelease(key);
+    if (auth_context) CFRelease(auth_context);
+    if (!data) return CKR_HOST_MEMORY;
     if (!der) {
         if (err) CFRelease(err);
         return CKR_FUNCTION_FAILED;
