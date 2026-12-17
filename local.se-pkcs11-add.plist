@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.se-pkcs11-add</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>SSH_ASKPASS=/usr/bin/true SSH_ASKPASS_REQUIRE=force /usr/bin/ssh-add -s /usr/local/lib/se-pkcs11.dylib</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/se-pkcs11-add.log</string>
+</dict>
+</plist>
