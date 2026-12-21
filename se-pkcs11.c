@@ -36,7 +36,8 @@
 //     reuse = yes
 //
 //   '#' starts a comment; names and yes/no may be in any case. An empty
-//   $SE_PKCS11_CONFIG counts as unset. Problems are reported on stderr.
+//   $SE_PKCS11_CONFIG counts as unset. Problems are reported on stderr and in
+//   the system log.
 //   A key that requires Touch ID asks for it at every signature. With
 //   "reuse = yes", one approval covers further signatures with the same key
 //   until macOS wants Touch ID again, about 10 minutes after the touch. That
@@ -56,13 +57,14 @@
 #include <strings.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 
 #include "pkcs11.h"
 
 #define LIB_VERSION_MAJOR   0
-#define LIB_VERSION_MINOR   3
+#define LIB_VERSION_MINOR   4
 #define MANUFACTURER        "se-pkcs11"
 #define TOKEN_LABEL         "Secure Enclave"
 
@@ -138,16 +140,30 @@ void  objc_autoreleasePoolPop(void *pool);
 
 // ---------- configuration ----------
 
-// Problems go to stderr: the terminal for ssh and ssh-keygen, the agent's
-// stderr when ssh-agent loads the module.
+// Problems go to stderr, the terminal for ssh and ssh-keygen, and to the
+// system log, because launchd runs ssh-agent with stderr at /dev/null.
 __attribute__((format(printf, 1, 2)))
 static void report(const char *fmt, ...) {
+    char text[PATH_MAX + 512];
     va_list ap;
     va_start(ap, fmt);
-    fputs(MANUFACTURER ": ", stderr);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    fprintf(stderr, MANUFACTURER ": %s\n", text);
+    os_log_error(OS_LOG_DEFAULT, MANUFACTURER ": %{public}s", text);
+}
+
+// Reports a failure and the reason macOS gave for it. err may be NULL.
+static void report_failure(const char *what, CFErrorRef err) {
+    if (!err) { report("%s", what); return; }
+    char reason[1024], domain[128];
+    CFStringRef text = CFErrorCopyDescription(err);
+    if (!text || !CFStringGetCString(text, reason, sizeof reason, kCFStringEncodingUTF8))
+        snprintf(reason, sizeof reason, "no description");
+    if (text) CFRelease(text);
+    if (!CFStringGetCString(CFErrorGetDomain(err), domain, sizeof domain, kCFStringEncodingUTF8))
+        snprintf(domain, sizeof domain, "unknown domain");
+    report("%s: %s (%s %ld)", what, reason, domain, (long)CFErrorGetCode(err));
 }
 
 static int hexval(int c) {
@@ -380,17 +396,31 @@ static int token_matches(CFDictionaryRef item) {
 // A new LocalAuthentication context (an LAContext object), or NULL if there
 // is none to be had. A key looked up with a context of its own asks for Touch
 // ID again; keys looked up without one ask only once per process, so the
-// module never signs without one.
-static CFTypeRef copy_auth_context(void) {
+// module never signs without one. The prompt names the key by its label.
+static CFTypeRef copy_auth_context(const char *label) {
     Class cls = objc_getClass("LAContext");
     if (!cls) return NULL;
     id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
-    return (CFTypeRef)send((id)cls, sel_registerName("new"));
+    CFTypeRef context = (CFTypeRef)send((id)cls, sel_registerName("new"));
+    if (!context) return NULL;
+
+    // The label is UTF-8, which "%s" in a CFString format would not decode.
+    CFStringRef name = CFStringCreateWithCString(NULL, label, kCFStringEncodingUTF8);
+    CFStringRef reason = !name ? NULL :
+        CFStringCreateWithFormat(NULL, NULL, CFSTR("sign with the SSH key \"%@\""), name);
+    if (reason) {
+        void (*set)(id, SEL, CFStringRef) = (void (*)(id, SEL, CFStringRef))objc_msgSend;
+        set((id)context, sel_registerName("setLocalizedReason:"), reason);
+        CFRelease(reason);
+    }
+    if (name) CFRelease(name);
+    return context;
 }
 
 // All private keys of all CryptoTokenKit tokens, with attributes and
-// references. The references use auth_context unless it is NULL.
-static CFArrayRef copy_token_keys(CFTypeRef auth_context) {
+// references. The references use auth_context unless it is NULL. *status is
+// that of the lookup, errSecItemNotFound if there are no keys.
+static CFArrayRef copy_token_keys(CFTypeRef auth_context, OSStatus *status) {
     const void *k[] = { kSecClass, kSecAttrKeyClass, kSecAttrAccessGroup, kSecReturnRef,
                         kSecReturnAttributes, kSecMatchLimit, kSecUseAuthenticationContext };
     const void *v[] = { kSecClassKey, kSecAttrKeyClassPrivate, kSecAttrAccessGroupToken, kCFBooleanTrue,
@@ -398,11 +428,12 @@ static CFArrayRef copy_token_keys(CFTypeRef auth_context) {
     CFIndex n = (CFIndex)(sizeof k / sizeof k[0]) - (auth_context ? 0 : 1);
     CFDictionaryRef query = CFDictionaryCreate(NULL, k, v, n,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    *status = errSecAllocate;
     if (!query) return NULL;
     CFTypeRef out = NULL;
-    OSStatus st = SecItemCopyMatching(query, &out);
+    *status = SecItemCopyMatching(query, &out);
     CFRelease(query);
-    if (st != errSecSuccess || !out) return NULL;
+    if (*status != errSecSuccess || !out) return NULL;
     if (CFGetTypeID(out) != CFArrayGetTypeID()) { CFRelease(out); return NULL; }
     return (CFArrayRef)out;
 }
@@ -447,10 +478,12 @@ static int read_key(CFDictionaryRef item, se_key *k, SecKeyRef *ref) {
     return ok;
 }
 
-static void reload_keys(void) {
+// Loads the listed keys into g_keys. Returns the status of the lookup.
+static OSStatus reload_keys(void) {
     g_nkeys = 0;
+    OSStatus status;
     void *pool = objc_autoreleasePoolPush();
-    CFArrayRef items = copy_token_keys(NULL);
+    CFArrayRef items = copy_token_keys(NULL, &status);
     for (CFIndex i = 0; items && i < CFArrayGetCount(items) && g_nkeys < MAX_KEYS; i++) {
         se_key k;
         if (read_key((CFDictionaryRef)CFArrayGetValueAtIndex(items, i), &k, NULL) &&
@@ -459,11 +492,28 @@ static void reload_keys(void) {
     }
     if (items) CFRelease(items);
     objc_autoreleasePoolPop(pool);
+    return status;
+}
+
+// Says why no key is offered although some are listed; status is that of the
+// lookup. Listed keys that are missing next to one that was found are fine:
+// several Macs may share a configuration file.
+static void report_missing_keys(OSStatus status) {
+    if (g_nwanted == 0 || g_nkeys > 0) return;       // load_config reports an empty list
+    if (status == errSecSuccess || status == errSecItemNotFound) {
+        report("none of the listed hashes belongs to a P-256 or P-384 key on this Mac, "
+               "compare them with `sc_auth list-ctk-identities`");
+        return;
+    }
+    CFErrorRef err = CFErrorCreate(NULL, kCFErrorDomainOSStatus, status, NULL);
+    report_failure("cannot look up keys", err);
+    if (err) CFRelease(err);
 }
 
 // Looks the private key up again right before signing, by its CKA_ID.
 static SecKeyRef copy_private_key(const unsigned char id[KEY_ID_LEN], CFTypeRef auth_context) {
-    CFArrayRef items = copy_token_keys(auth_context);
+    OSStatus status;
+    CFArrayRef items = copy_token_keys(auth_context, &status);
     if (!items) return NULL;
     SecKeyRef found = NULL;
     for (CFIndex i = 0; i < CFArrayGetCount(items) && !found; i++) {
@@ -657,22 +707,35 @@ static int auth_canceled(CFErrorRef err) {
     return 0;
 }
 
-// Signs with the private key of k, looked up with auth_context.
-static CK_RV sign_with_context(const se_key *k, CFDataRef digest, SecKeyAlgorithm algorithm,
-                               CFTypeRef auth_context, CK_BYTE *sig) {
-    SecKeyRef key = copy_private_key(k->id, auth_context);
-    if (!key) return CKR_KEY_HANDLE_INVALID;
-    CFErrorRef err = NULL;
-    CFDataRef der = SecKeyCreateSignature(key, algorithm, digest, &err);
-    CFRelease(key);
-    if (!der) {
-        CK_RV rv = auth_canceled(err) ? CKR_FUNCTION_CANCELED : CKR_FUNCTION_FAILED;
-        if (err) CFRelease(err);
-        return rv;
-    }
-    int ok = ecdsa_der_to_raw(CFDataGetBytePtr(der), (size_t)CFDataGetLength(der), sig, k->field_len);
+// Signs with key and writes r || s, each of field_len bytes, to sig. If macOS
+// refuses, *err is the reason, for the caller to release.
+static CK_RV sign_with_key(SecKeyRef key, size_t field_len, CFDataRef digest,
+                           SecKeyAlgorithm algorithm, CK_BYTE *sig, CFErrorRef *err) {
+    CFDataRef der = SecKeyCreateSignature(key, algorithm, digest, err);
+    if (!der) return auth_canceled(*err) ? CKR_FUNCTION_CANCELED : CKR_FUNCTION_FAILED;
+    int ok = ecdsa_der_to_raw(CFDataGetBytePtr(der), (size_t)CFDataGetLength(der), sig, field_len);
     CFRelease(der);
     return ok ? CKR_OK : CKR_FUNCTION_FAILED;
+}
+
+// Signs with the private key of k, looked up with auth_context.
+static CK_RV sign_with_context(const se_key *k, CFDataRef digest, SecKeyAlgorithm algorithm,
+                               CFTypeRef auth_context, CK_BYTE *sig, CFErrorRef *err) {
+    SecKeyRef key = copy_private_key(k->id, auth_context);
+    if (!key) return CKR_KEY_HANDLE_INVALID;
+    CK_RV rv = sign_with_key(key, k->field_len, digest, algorithm, sig, err);
+    CFRelease(key);
+    return rv;
+}
+
+// Says why a signature failed, unless its prompt was cancelled.
+static void report_sign_failure(const se_key *k, CK_RV rv, CFErrorRef err) {
+    if (rv == CKR_FUNCTION_CANCELED) return;
+    char what[64] = "cannot sign with key ";
+    size_t n = strlen(what);
+    for (size_t i = 0; i < KEY_ID_LEN; i++, n += 2) snprintf(what + n, sizeof what - n, "%02X", k->id[i]);
+    if (rv == CKR_KEY_HANDLE_INVALID) report("%s: not found on this Mac", what);
+    else report_failure(what, err);
 }
 
 // Signs a digest with the private key of k and writes r || s to sig. May wait
@@ -690,7 +753,9 @@ static CK_RV sign_digest(const se_key *k, const CK_BYTE *digest, CK_ULONG len, C
     CFTypeRef context = copy_approved_context(k->id);
     UNLOCK();
     if (context) {
-        rv = sign_with_context(k, data, algorithm, context, sig);
+        CFErrorRef err = NULL;
+        rv = sign_with_context(k, data, algorithm, context, sig, &err);
+        if (err) CFRelease(err);                      // not reported: approvals do run out
         CFRelease(context);
         if (rv != CKR_OK) {                           // used up: ask again below
             LOCK();
@@ -703,18 +768,22 @@ static CK_RV sign_digest(const se_key *k, const CK_BYTE *digest, CK_ULONG len, C
     // Touch ID asks for it, also in a long-lived process such as ssh-agent's
     // helper.
     if (rv != CKR_OK) {
-        context = copy_auth_context();
+        context = copy_auth_context(k->label);
         if (!context) {
             report("LocalAuthentication is not available, refusing to sign");
             rv = CKR_FUNCTION_FAILED;
         } else {
-            rv = sign_with_context(k, data, algorithm, context, sig);
+            CFErrorRef err = NULL;
+            rv = sign_with_context(k, data, algorithm, context, sig, &err);
             if (rv == CKR_OK) {
                 forbid_interaction(context);
                 LOCK();
                 keep_approved_context(k->id, context);
                 UNLOCK();
+            } else {
+                report_sign_failure(k, rv, err);
             }
+            if (err) CFRelease(err);
             CFRelease(context);
         }
     }
@@ -735,7 +804,7 @@ static CK_RV se_Initialize(CK_VOID_PTR args) {
     (void)args;
     LOCK();
     load_config();
-    reload_keys();
+    report_missing_keys(reload_keys());
     UNLOCK();
     return CKR_OK;
 }

@@ -6,8 +6,9 @@
 // dylib, when given, is also loaded and checked through C_GetFunctionList.
 // Nothing here adds, deletes or signs with a keychain key, so Touch ID never
 // prompts, and the tests pass on machines without any Secure Enclave keys
-// (such as CI runners). HOME points to a temporary directory throughout, so
-// ~/.ssh is never read.
+// (such as CI runners). What is signed is signed with keys that exist only in
+// memory. HOME points to a temporary directory throughout, so ~/.ssh is never
+// read.
 
 #include "se-pkcs11.c"
 
@@ -105,6 +106,69 @@ static void t_load(void) {
     t_capture_begin();
     load_config();
     t_capture_end();
+}
+
+// ---------- messages ----------
+
+static int t_count(const char *s, const char *what) {
+    int n = 0;
+    for (; (s = strstr(s, what)); s += strlen(what)) n++;
+    return n;
+}
+
+static void test_report_failure(void) {
+    puts("failure messages");
+    t_capture_begin();
+    report_failure("it broke", NULL);
+    t_capture_end();
+    CHECK(strcmp(t_err, "se-pkcs11: it broke\n") == 0);
+
+    // The description, whatever its language, then the domain and the code.
+    const void *k[] = { kCFErrorLocalizedDescriptionKey }, *v[] = { CFSTR("\u043d\u0435\u0442") };
+    CFErrorRef err = CFErrorCreateWithUserInfoKeysAndValues(NULL, CFSTR("com.apple.LocalAuthentication"),
+                                                           -1004, k, v, 1);
+    t_capture_begin();
+    report_failure("it broke", err);
+    t_capture_end();
+    CHECK(strcmp(t_err, "se-pkcs11: it broke: \u043d\u0435\u0442 (com.apple.LocalAuthentication -1004)\n") == 0);
+
+    // A failed signature names the key by its hash; a cancelled prompt is not reported.
+    se_key key = { .field_len = 32 };
+    t_id(H1, key.id);
+    t_capture_begin();
+    report_sign_failure(&key, CKR_FUNCTION_CANCELED, err);
+    t_capture_end();
+    CHECK(!*t_err);
+    t_capture_begin();
+    report_sign_failure(&key, CKR_FUNCTION_FAILED, err);
+    t_capture_end();
+    CHECK(strstr(t_err, "cannot sign with key " H1 ": ") && strstr(t_err, "(com.apple.LocalAuthentication -1004)"));
+    t_capture_begin();
+    report_sign_failure(&key, CKR_KEY_HANDLE_INVALID, NULL);
+    t_capture_end();
+    CHECK(strcmp(t_err, "se-pkcs11: cannot sign with key " H1 ": not found on this Mac\n") == 0);
+    CFRelease(err);
+}
+
+static const char *t_missing(int wanted, size_t found, OSStatus status) {
+    g_nwanted = wanted;
+    g_nkeys = found;
+    t_capture_begin();
+    report_missing_keys(status);
+    t_capture_end();
+    g_nwanted = 0;
+    g_nkeys = 0;
+    return t_err;
+}
+
+static void test_report_missing_keys(void) {
+    puts("missing keys");
+    CHECK(strstr(t_missing(1, 0, errSecItemNotFound), "none of the listed hashes") != NULL);  // no keys
+    CHECK(strstr(t_missing(2, 0, errSecSuccess), "none of the listed hashes") != NULL);       // only others
+    CHECK(!*t_missing(2, 1, errSecSuccess));                   // the other one may be another Mac's
+    CHECK(!*t_missing(0, 0, errSecItemNotFound));              // load_config has said why
+    CHECK(strstr(t_missing(1, 0, errSecInteractionNotAllowed), "cannot look up keys: ") &&
+          strstr(t_err, "(NSOSStatusErrorDomain -25308)") && !strstr(t_err, "none of the listed"));
 }
 
 // ---------- configuration ----------
@@ -324,22 +388,29 @@ static void test_token_matches(void) {
     CFRelease(ctk); CFRelease(piv); CFRelease(none); CFRelease(number);
 }
 
-// A keychain item as copy_token_keys returns it, holding a new software key
-// of the given size (it exists only in memory).
-static CFDictionaryRef t_key_item(int bits) {
+// A new software key of the given size. It exists only in memory.
+static SecKeyRef t_software_key(int bits) {
     CFNumberRef size = CFNumberCreate(NULL, kCFNumberIntType, &bits);
-    const void *pk[] = { kSecAttrKeyType, kSecAttrKeySizeInBits };
-    const void *pv[] = { kSecAttrKeyTypeECSECPrimeRandom, size };
-    CFDictionaryRef params = CFDictionaryCreate(NULL, pk, pv, 2,
+    const void *k[] = { kSecAttrKeyType, kSecAttrKeySizeInBits };
+    const void *v[] = { kSecAttrKeyTypeECSECPrimeRandom, size };
+    CFDictionaryRef params = CFDictionaryCreate(NULL, k, v, 2,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     SecKeyRef key = SecKeyCreateRandomKey(params, NULL);
+    CFRelease(size);
+    CFRelease(params);
+    return key;
+}
+
+// A keychain item as copy_token_keys returns it, holding a new software key.
+static CFDictionaryRef t_key_item(int bits) {
+    SecKeyRef key = t_software_key(bits);
     unsigned char id_bytes[KEY_ID_LEN] = { 0x5E };
     CFDataRef id = CFDataCreate(NULL, id_bytes, KEY_ID_LEN);
     const void *k[] = { kSecAttrTokenID, kSecAttrApplicationLabel, kSecAttrLabel, kSecValueRef };
     const void *v[] = { CFSTR("com.apple.ctkcard:user"), id, CFSTR("soft"), key };
     CFDictionaryRef item = CFDictionaryCreate(NULL, k, v, key ? 4 : 3,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFRelease(size); CFRelease(params); CFRelease(id);
+    CFRelease(id);
     if (key) CFRelease(key);
     return item;
 }
@@ -385,14 +456,27 @@ static void test_auth_canceled(void) {
     CHECK(!auth_canceled(NULL));
 }
 
+// Is this the text of the context's Touch ID prompt?
+static int t_prompt_is(CFTypeRef context, CFStringRef want) {
+    CFStringRef (*get)(id, SEL) = (CFStringRef (*)(id, SEL))objc_msgSend;
+    CFStringRef text = context ? get((id)context, sel_registerName("localizedReason")) : NULL;
+    return text && CFEqual(text, want);
+}
+
 static void test_auth_context(void) {
     puts("authentication context");
-    CFTypeRef a = copy_auth_context(), b = copy_auth_context();
+    CFTypeRef a = copy_auth_context("ssh-p384"), b = copy_auth_context("\u043a\u043b\u044e\u0447");
     CHECK(a != NULL && b != NULL && a != b);
-    CFArrayRef plain = copy_token_keys(NULL), with_context = copy_token_keys(a);
+    OSStatus status = errSecParam, context_status = errSecParam;
+    CFArrayRef plain = copy_token_keys(NULL, &status), with_context = copy_token_keys(a, &context_status);
     CHECK((plain ? CFArrayGetCount(plain) : 0) == (with_context ? CFArrayGetCount(with_context) : 0));
+    CHECK((status == errSecSuccess) == (plain != NULL) && context_status == status);
     if (plain) CFRelease(plain);
     if (with_context) CFRelease(with_context);
+
+    // The prompt names the key, also by a label that is not ASCII.
+    CHECK(t_prompt_is(a, CFSTR("sign with the SSH key \"ssh-p384\"")));
+    CHECK(t_prompt_is(b, CFSTR("sign with the SSH key \"\u043a\u043b\u044e\u0447\"")));
 
     // A kept context must never ask for Touch ID.
     BOOL (*get)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
@@ -548,6 +632,72 @@ static void test_ecdsa_der_to_raw(void) {
     CHECK(!ecdsa_der_to_raw(three_byte_len, sizeof three_byte_len, raw, 32));
 }
 
+// The content octets of a DER INTEGER: no leading zeros, but one in front of a
+// value whose top bit is set.
+static size_t t_der_int(unsigned char *out, const unsigned char *v, size_t len) {
+    size_t n = 0;
+    while (len > 1 && *v == 0) { v++; len--; }
+    if (*v & 0x80) out[n++] = 0;
+    memcpy(out + n, v, len);
+    return n + len;
+}
+
+// Does SecKeyVerifySignature accept a signature in the module's format?
+static int t_verify(SecKeyRef pub, size_t field_len, const unsigned char *digest, size_t len,
+                    const unsigned char *sig) {
+    unsigned char der[110], r[49], s[49];
+    size_t rlen = t_der_int(r, sig, field_len), slen = t_der_int(s, sig + field_len, field_len);
+    CFDataRef signature = CFDataCreate(NULL, der, (CFIndex)t_der(der, r, rlen, s, slen));
+    CFDataRef data = CFDataCreate(NULL, digest, (CFIndex)len);
+    int ok = SecKeyVerifySignature(pub, digest_algorithm(len), data, signature, NULL);
+    CFRelease(signature);
+    CFRelease(data);
+    return ok;
+}
+
+// Few rounds, as each takes some 50 ms with the sanitizers. They are bound to
+// include values with and without a sign byte; the rare ones with leading
+// zeros are left to test_ecdsa_der_to_raw.
+static void test_sign_with_key(void) {
+    puts("signatures");
+    enum { ROUNDS = 12 };
+    static const size_t fields[] = { 32, 48 }, digests[] = { 32, 48, 64 };
+    for (size_t f = 0; f < 2; f++) {
+        size_t field = fields[f];
+        SecKeyRef key = t_software_key((int)field * 8), pub = key ? SecKeyCopyPublicKey(key) : NULL;
+        CHECK(key && pub);
+        if (!key || !pub) return;
+
+        unsigned char digest[64], sig[2 * 48];
+        int good = 0;
+        for (int i = 0; i < ROUNDS; i++) {
+            size_t len = digests[i % 3];
+            arc4random_buf(digest, len);
+            memset(sig, 0xEE, sizeof sig);
+            CFDataRef data = CFDataCreate(NULL, digest, (CFIndex)len);
+            CFErrorRef err = NULL;
+            good += sign_with_key(key, field, data, digest_algorithm(len), sig, &err) == CKR_OK && !err &&
+                    t_verify(pub, field, digest, len, sig);
+            if (err) CFRelease(err);
+            CFRelease(data);
+        }
+        CHECK(good == ROUNDS);
+
+        // The check above can fail: another digest does not verify.
+        digest[0] ^= 1;
+        CHECK(!t_verify(pub, field, digest, digests[(ROUNDS - 1) % 3], sig));
+
+        // A key that cannot sign: macOS gives a reason.
+        CFDataRef data = CFDataCreate(NULL, digest, 32);
+        CFErrorRef err = NULL;
+        CHECK(sign_with_key(pub, field, data, digest_algorithm(32), sig, &err) == CKR_FUNCTION_FAILED && err);
+        if (err) CFRelease(err);
+        CFRelease(data);
+        CFRelease(key);
+        CFRelease(pub);
+    }
+}
+
 static void test_digest_algorithm(void) {
     puts("digest algorithms");
     CHECK(CFEqual(digest_algorithm(32), kSecKeyAlgorithmECDSASignatureDigestX962SHA256));
@@ -694,7 +844,11 @@ static void test_objects(void) {
     // The made-up key is not in the keychain: the lookup fails before any
     // signing, and the operation ends.
     siglen = sizeof sig;
-    CHECK(se_Sign(0, digest, 48, sig, &siglen) == CKR_KEY_HANDLE_INVALID);
+    t_capture_begin();
+    CK_RV rv = se_Sign(0, digest, 48, sig, &siglen);
+    t_capture_end();
+    CHECK(rv == CKR_KEY_HANDLE_INVALID && strstr(t_err, "cannot sign with key A1A1A1A1") &&
+          strstr(t_err, "not found on this Mac"));
     CHECK(se_Sign(0, digest, 48, sig, &siglen) == CKR_OPERATION_NOT_INITIALIZED);
 
     // With reuse on, a failed signature leaves no approval behind, and an
@@ -702,13 +856,20 @@ static void test_objects(void) {
     g_touch_id_reuse = 1;
     CHECK(se_SignInit(0, &ecdsa, 2) == CKR_OK);
     siglen = sizeof sig;
-    CHECK(se_Sign(0, digest, 32, sig, &siglen) == CKR_KEY_HANDLE_INVALID && t_approvals() == 0);
-    CFTypeRef stale = copy_auth_context();          // a real one: the lookup hands it to the system
+    t_capture_begin();
+    rv = se_Sign(0, digest, 32, sig, &siglen);
+    t_capture_end();
+    CHECK(rv == CKR_KEY_HANDLE_INVALID && t_approvals() == 0);
+    CFTypeRef stale = copy_auth_context("stale");   // a real one: the lookup hands it to the system
     forbid_interaction(stale);
     keep_approved_context(g_keys[0].id, stale);
     CHECK(t_approvals() == 1 && se_SignInit(0, &ecdsa, 2) == CKR_OK);
     siglen = sizeof sig;
-    CHECK(se_Sign(0, digest, 32, sig, &siglen) == CKR_KEY_HANDLE_INVALID && t_approvals() == 0);
+    t_capture_begin();
+    rv = se_Sign(0, digest, 32, sig, &siglen);
+    t_capture_end();
+    CHECK(rv == CKR_KEY_HANDLE_INVALID && t_approvals() == 0);
+    CHECK(t_count(t_err, "se-pkcs11: ") == 1);      // the approval that ran out is not reported
     CHECK(stale && CFGetRetainCount(stale) == 1);
     if (stale) CFRelease(stale);
     g_touch_id_reuse = 0;
@@ -734,7 +895,12 @@ static void test_function_list(CK_FUNCTION_LIST_PTR fl) {
     CHECK(fl->C_GenerateKeyPair(0, NULL, NULL, 0, NULL, 0, NULL, NULL) == CKR_FUNCTION_NOT_SUPPORTED);
     CHECK(fl->C_WaitForSlotEvent(0, NULL, NULL) == CKR_FUNCTION_NOT_SUPPORTED);
 
-    CHECK(fl->C_Initialize(NULL) == CKR_OK);
+    // The configuration lists a made-up key, see main().
+    t_capture_begin();
+    CK_RV rv = fl->C_Initialize(NULL);
+    t_capture_end();
+    CHECK(rv == CKR_OK && t_count(t_err, "se-pkcs11: ") == 1 &&
+          (strstr(t_err, "none of the listed hashes") || strstr(t_err, "cannot look up keys")));
     CK_INFO info;
     CHECK(fl->C_GetInfo(&info) == CKR_OK && memcmp(info.manufacturerID, "se-pkcs11 ", 10) == 0);
     CHECK(info.libraryVersion.major == LIB_VERSION_MAJOR && info.libraryVersion.minor == LIB_VERSION_MINOR);
@@ -799,6 +965,8 @@ int main(int argc, char **argv) {
     setenv("HOME", t_dir, 1);
     unsetenv(ENV_CONFIG);
 
+    test_report_failure();
+    test_report_missing_keys();
     test_key_hashes();
     test_parse_config();
     test_load_config();
@@ -810,6 +978,7 @@ int main(int argc, char **argv) {
     test_approvals();
     test_ecdsa_der_to_raw();
     test_digest_algorithm();
+    test_sign_with_key();
     test_objects();
     // The module loaded for real: a list whose made-up key matches nothing.
     t_write(t_conf, "[keys]\n" H1 "\n");

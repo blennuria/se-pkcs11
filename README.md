@@ -18,9 +18,9 @@ support `sk-` keys. P-256 keys work the same way.
 
 ## Setup
 
-You need a Mac with a Secure Enclave and a macOS whose `sc_auth` has the
-`create-ctk-identity` command (see `man sc_auth`). Building from source also
-needs the Xcode Command Line Tools (`xcode-select --install`).
+You need a Mac with a Secure Enclave and macOS 14 or later, the first version
+whose `sc_auth` can create keys there. Building from source also needs the
+Xcode Command Line Tools (`xcode-select --install`).
 
 ### 1. Install the module
 
@@ -33,9 +33,15 @@ Or download a build from [Releases](../../releases):
 
 ```sh
 shasum -a 256 -c se-pkcs11.dylib.sha256
+gh attestation verify se-pkcs11.dylib --repo blennuria/se-pkcs11
 xattr -d com.apple.quarantine se-pkcs11.dylib    # only if a browser downloaded it
+sudo install -d /usr/local/lib
 sudo install -m 755 se-pkcs11.dylib /usr/local/lib/
 ```
+
+The checksum only catches a broken download. The second command, which needs
+the [GitHub CLI](https://cli.github.com), proves that GitHub Actions built the
+file from this repository. Releases up to v0.3.0 have no such proof.
 
 ### 2. Create a key
 
@@ -49,6 +55,9 @@ sc_auth create-ctk-identity -l ssh-p384 -k p-384-ne -t bio
   cannot tell them apart.
 - `-t bio` makes every signature ask for Touch ID. `-t none` never asks.
 - `-l` sets the label, which becomes the comment of the public key.
+
+The key exists only in this Mac's enclave and cannot be backed up. Keep
+another way into your servers in case you lose the Mac or delete the key.
 
 ### 3. List the key
 
@@ -72,8 +81,8 @@ the `[keys]` section of `~/.ssh/se-pkcs11.conf`:
 3C9F0E5D8A2B7C41E6D09F18A3B5C7D2E4F60819   # ssh-p384
 ```
 
-`#` starts a comment. If the file is missing or unreadable, or lists no valid
-hash, the module offers no keys and prints the reason to stderr. To use
+`#` starts a comment. If the file is missing or unreadable, or lists no key of
+this Mac, the module offers no keys and prints the reason to stderr. To use
 another file, set `SE_PKCS11_CONFIG` to its path.
 
 ### 4. Export the public key
@@ -84,6 +93,13 @@ ssh-keygen -D /usr/local/lib/se-pkcs11.dylib > ~/.ssh/se-p384.pub
 
 This writes one line per listed key, ending with its label. Add the line to
 `~/.ssh/authorized_keys` on your servers, or wherever you register SSH keys.
+
+ssh reads only the first key of a `.pub` file. If you list several keys, write
+each to a file of its own, picked by its label:
+
+```sh
+ssh-keygen -D /usr/local/lib/se-pkcs11.dylib | grep ' ssh-p384$' > ~/.ssh/se-p384.pub
+```
 
 ### 5. Configure ssh
 
@@ -97,7 +113,9 @@ Host *
 ```
 
 Now `ssh <host>` signs with the enclave key. With a `-t bio` key, every new
-connection asks for Touch ID. To be asked less often, add to the same block:
+connection asks for Touch ID. The prompt names the key: `ctkcardtoken is trying
+to sign with the SSH key "ssh-p384"`, where `ctkcardtoken` is the part of macOS
+that holds the key. To be asked less often, add to the same block:
 
 ```
     ControlMaster auto
@@ -108,27 +126,41 @@ connection asks for Touch ID. To be asked less often, add to the same block:
 New connections to a host then reuse an open one, which stays up for 10
 minutes after the last of them closes, and need no signature.
 
+This configuration also changes how ssh treats your other keys:
+
+- With an `IdentityFile` line, ssh no longer tries its default keys, such as
+  `~/.ssh/id_ed25519`. Add an `IdentityFile` line for each key you still use,
+  or replace `Host *` by the hosts that this key is for.
+- Where `PKCS11Provider` is set, the ssh of macOS ignores `UseKeychain`. The
+  setup with ssh-agent below does not have this effect.
+
 ## ssh-agent
 
 To use the keys through `ssh-agent` instead, for example to forward the
 agent, add the module to it. ssh then needs no `PKCS11Provider` line.
 
 ```sh
+ssh-add -P -s /usr/local/lib/se-pkcs11.dylib
+```
+
+`-P` skips the prompt for a PIN, which the module does not have. It is new in
+OpenSSH 10.6 (see `ssh -V`). Older versions always ask, and two variables
+answer them with an empty PIN:
+
+```sh
 SSH_ASKPASS=/usr/bin/true SSH_ASKPASS_REQUIRE=force ssh-add -s /usr/local/lib/se-pkcs11.dylib
 ```
 
-`ssh-add -s` always asks for a PIN. The module has none, and the two
-variables answer the prompt with an empty one.
 [`local.se-pkcs11-add.plist`](local.se-pkcs11-add.plist) is a LaunchAgent that
-runs this command at every login:
+runs the second command, which works with any version, at every login:
 
 ```sh
 cp local.se-pkcs11-add.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.se-pkcs11-add.plist
 ```
 
-To undo it, run `launchctl bootout gui/$(id -u)/local.se-pkcs11-add` and
-delete the file.
+Its output goes to `~/Library/Logs/se-pkcs11-add.log`. To undo it, run
+`launchctl bootout gui/$(id -u)/local.se-pkcs11-add` and delete the file.
 
 The agent differs from the direct setup in three ways:
 
@@ -164,13 +196,24 @@ them for that host only.
 - `cannot read public key from pkcs11` from `ssh-keygen -D` means the module
   offered no keys. Compare your hash with `sc_auth list-ctk-identities` and
   look for messages that start with `se-pkcs11:`.
-- `C_Sign failed: 80` means the Touch ID prompt was cancelled, and
-  `C_Sign failed: 6` that macOS refused to sign for another reason.
+- `C_Sign failed: 80` means the Touch ID prompt was cancelled. After any other
+  `C_Sign failed`, look for `se-pkcs11: cannot sign with key`, which gives the
+  reason.
+- `UNPROTECTED PRIVATE KEY FILE` about the `.pub` file, after a signature
+  failed, is harmless: ssh goes on to try that file as a private key.
+  `chmod 600 ~/.ssh/se-p384.pub` shortens the warning to one line.
+- `agent refused operation` means the Touch ID prompt was cancelled or the
+  module failed inside ssh-agent, whose messages do not reach your terminal.
+  The system log has them:
+
+  ```sh
+  log show --last 5m --predicate 'eventMessage BEGINSWITH "se-pkcs11: "'
+  ```
 
 ## Limits
 
-- Tested on macOS 27.2 on Apple silicon, with the system OpenSSH 10.5p1.
-  Not tested: Intel Macs.
+- Tested on macOS 27.3 on Apple silicon, with the system OpenSSH 10.6p1 and
+  Homebrew's 10.6p2. Not tested: Intel Macs.
 - P-256 and P-384 keys only, at most 16 of them. `sc_auth` makes P-521 keys
   only exportable (there is no `p-521-ne`), so they do not stay in the
   enclave, and the module skips them.
@@ -181,12 +224,15 @@ them for that host only.
 ## Development
 
 The module is one file, `se-pkcs11.c`; its header comment explains how it
-works. `make test` runs the tests, which never sign, so nothing prompts.
-`pkcs11.h` is taken unmodified from
+works. `make test` runs the tests, which sign only with throwaway keys in
+memory, so nothing prompts. `pkcs11.h` is taken unmodified from
 [openssh-portable](https://github.com/openssh/openssh-portable) (tag
-`V_10_6_P2`) and carries its own license notice. GitHub Actions builds and
-tests every push, and pushing a `v*` tag publishes a release. The released
-binary is universal (arm64 and x86_64) and runs on macOS 12 or later.
+`V_10_6_P2`) and carries its own license notice.
+
+GitHub Actions builds and tests every push, and pushing a `v*` tag publishes a
+release. The tag has to match `LIB_VERSION_MAJOR` and `LIB_VERSION_MINOR` in
+`se-pkcs11.c`: `v0.4.0` for version 0.4. The released binary is universal
+(arm64 and x86_64).
 
 ## License
 

@@ -6,9 +6,8 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string><string>-c</string>
-    <string>SSH_ASKPASS=/usr/bin/true SSH_ASKPASS_REQUIRE=force /usr/bin/ssh-add -s /usr/local/lib/se-pkcs11.dylib</string>
+    <string>SSH_ASKPASS=/usr/bin/true SSH_ASKPASS_REQUIRE=force /usr/bin/ssh-add -s /usr/local/lib/se-pkcs11.dylib 2&gt;~/Library/Logs/se-pkcs11-add.log</string>
   </array>
   <key>RunAtLoad</key><true/>
-  <key>StandardErrorPath</key><string>/tmp/se-pkcs11-add.log</string>
 </dict>
 </plist>

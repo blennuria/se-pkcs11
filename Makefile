@@ -2,7 +2,7 @@
 # macOS only; needs the Xcode Command Line Tools (xcode-select --install).
 #
 #   make                 build se-pkcs11.dylib (universal: arm64 + x86_64)
-#   make test            build and run the tests (they never sign and never prompt)
+#   make test            build and run the tests (they sign with no keychain key and never prompt)
 #   sudo make install    install into $(LIBDIR), /usr/local/lib by default
 #   sudo make uninstall
 #   make clean
@@ -15,7 +15,7 @@ TEST = se-pkcs11-test
 PREFIX   ?= /usr/local
 LIBDIR   ?= $(PREFIX)/lib
 ARCHS    ?= arm64 x86_64
-MACOSX_DEPLOYMENT_TARGET ?= 12.0
+MACOSX_DEPLOYMENT_TARGET ?= 14.0
 CFLAGS   ?= -O2
 SANITIZE ?= -fsanitize=address,undefined -fno-sanitize-recover=all
 
