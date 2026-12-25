@@ -26,6 +26,8 @@ Xcode Command Line Tools (`xcode-select --install`).
 ### 1. Install the module
 
 ```sh
+git clone https://github.com/blennuria/se-pkcs11.git
+cd se-pkcs11
 make
 sudo make install    # copies se-pkcs11.dylib to /usr/local/lib
 ```
@@ -237,4 +239,4 @@ release. The tag has to match `LIB_VERSION_MAJOR` and `LIB_VERSION_MINOR` in
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). `pkcs11.h` keeps its own notice.
+MIT, see [`LICENSE`](https://github.com/blennuria/se-pkcs11/blob/main/LICENSE). `pkcs11.h` keeps its own notice.
