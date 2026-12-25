@@ -1,7 +1,9 @@
-# se-pkcs11
+# se-pkcs11: plain ECDSA SSH keys in the Mac's Secure Enclave
 
-SSH with a key that lives in the Mac's Secure Enclave, used as a plain
-`ecdsa-sha2-nistp384` key.
+SSH from macOS with a key that lives in the Secure Enclave, used as a plain
+`ecdsa-sha2-nistp384` or `ecdsa-sha2-nistp256` key. Works with the `ssh` that
+comes with macOS, can ask for Touch ID, and needs no FIDO (`sk-`) support on
+the server.
 
 ## Why
 
@@ -12,9 +14,8 @@ also create a P-384 key in the enclave, but ssh then has no way to use it.
 
 `se-pkcs11.dylib` is a small PKCS#11 module that fills this gap. OpenSSH
 loads it with `PKCS11Provider` and sees the enclave's keys as ordinary ECDSA
-keys, so a P-384 key is simply `ecdsa-sha2-nistp384`. The private key stays
-in the enclave, signing can require Touch ID, and the server does not need to
-support `sk-` keys. P-256 keys work the same way.
+keys: a P-384 key is simply `ecdsa-sha2-nistp384`, and a P-256 key is
+`ecdsa-sha2-nistp256`. The private key never leaves the enclave.
 
 ## Setup
 
@@ -29,7 +30,7 @@ make
 sudo make install    # copies se-pkcs11.dylib to /usr/local/lib
 ```
 
-Or download a build from [Releases](../../releases):
+Or download a build from [Releases](https://github.com/blennuria/se-pkcs11/releases):
 
 ```sh
 shasum -a 256 -c se-pkcs11.dylib.sha256
